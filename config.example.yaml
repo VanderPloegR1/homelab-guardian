@@ -376,7 +376,7 @@ repair:
 
 notifications:
   # Delivery mode:
-  #   direct — Guardian messages you over Telegram itself (standalone, no AI).
+  #   direct — Guardian messages you itself over Telegram and/or email (standalone, no AI).
   #   agent  — Guardian hands each confirmed change to an attached AI agent's
   #            webhook (below) so the AGENT is the single voice: it reports the
   #            change and offers to fix it. In agent mode Telegram is dormant,
@@ -399,6 +399,47 @@ notifications:
     # it is announced. 1 = immediate. 2 is recommended once scans run on a
     # schedule — one network blip will no longer page you.
     confirm_scans: 1
+  email:
+    # Optional. Emails confirmed changes, like the Telegram channel. In agent
+    # mode it is used only for the critical fallbacks (agent unreachable /
+    # agent never acknowledged), alongside Telegram if that is enabled too.
+    #
+    # Every email goes through an outbox in the SQLite database: it is only
+    # marked sent once the SMTP server accepts it. If the server is down or
+    # answers 4xx, Guardian retries (1, 2, 5, 10, 20, 30, then every 60 min)
+    # from the scan loop, which wakes about once a minute; a 5xx rejection or
+    # retry.max_age_hours without success marks it failed. Problems show up as
+    # the "Email alert delivery" check (email_delivery) on the dashboard.
+    enabled: false
+    send_on: changes            # always | changes | problems (same as telegram)
+    to: []                      # e.g. [you@example.com]
+    from: ""                    # e.g. "Homelab Guardian <guardian@example.com>"
+    dashboard_url: ""           # link included in each email
+    smtp:
+      host: ""
+      port: 587
+      security: starttls        # starttls | ssl (465) | none
+      username: ""              # also used as the envelope sender, so bounces return here
+      password_env: "GUARDIAN_SMTP_PASSWORD"
+    retry:
+      max_age_hours: 24         # give up (status failed) after this long
+      stale_minutes: 15         # email_delivery warns when mail waits longer than this
+      problem_window_hours: 24  # how long a failure/bounce keeps email_delivery critical
+    # Bounce detection. Guardian asks the SMTP server for delivery status
+    # notifications (DSN: NOTIFY=FAILURE,DELAY, RET=HDRS, ENVID) and reads them
+    # back from the sender mailbox over IMAP. A permanent bounce (5.x.x) marks
+    # the email bounced and turns email_delivery critical; a temporary one
+    # (4.x.x) re-queues it; "delayed" reports become a warning. Mail that is not
+    # a Guardian bounce is left unread.
+    imap:
+      enabled: false
+      host: ""                  # usually the same server as SMTP
+      port: 993
+      security: ssl             # ssl | starttls | none
+      # username / password_env default to the smtp ones
+      folder: INBOX
+      poll_minutes: 5
+      # processed_folder: Guardian-Bounces   # move handled bounces here (folder must exist)
   # Used only when mode: agent. Guardian POSTs the same flap-damped, confirmed
   # transitions (enriched with each check's evidence + recommended_action) to
   # the agent's intake webhook as a structured JSON event — Guardian decides

@@ -51,6 +51,18 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "send_on": "changes",
             "confirm_scans": 1,
         },
+        "email": {
+            "enabled": False,
+            "send_on": "changes",
+            "to": [],
+            "from": "",
+            "dashboard_url": "",
+            "smtp": {"host": "", "port": 587, "security": "starttls", "username": "",
+                     "password_env": "GUARDIAN_SMTP_PASSWORD"},
+            "retry": {"max_age_hours": 24, "stale_minutes": 15, "problem_window_hours": 24},
+            "imap": {"enabled": False, "host": "", "port": 993, "security": "ssl", "folder": "INBOX",
+                     "poll_minutes": 5},
+        },
     },
 }
 

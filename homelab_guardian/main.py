@@ -30,7 +30,7 @@ from homelab_guardian.diff import diff_scans
 from homelab_guardian.doctor import run_doctor
 from homelab_guardian.explain import explain
 from homelab_guardian.models import HealthCheck
-from homelab_guardian.notifications import telegram_notifier
+from homelab_guardian.notifications import email_notifier, telegram_notifier
 from homelab_guardian.reports.markdown_report import write_report
 from homelab_guardian.secrets import SecretStore, build_store
 
@@ -146,6 +146,15 @@ def run_scan(config_path: str) -> int:
             traceback.print_exc()
 
         checks = _collect_all(config, secrets)
+        # The alert path is part of the homelab: surface email failures/bounces
+        # as a regular check (dashboard, report, agent, notifications).
+        email_config = config.get("notifications", {}).get("email", {}) or {}
+        try:
+            email_notifier.flush_outbox(email_config, conn, secrets=secrets)  # one-shot/cron runs retry here
+            email_notifier.poll_bounces(email_config, conn, secrets=secrets)
+            checks.extend(email_notifier.delivery_checks(email_config, conn))
+        except Exception:
+            traceback.print_exc()
         acked_ids = _apply_acks(conn, checks)
         diff = _diff_against_previous(conn, checks, acked_ids)
         narrative = explain(config.get("ai", {}), checks, diff, secrets=secrets)
@@ -195,8 +204,12 @@ def _dispatch_notifications(config, checks, events, scan_id, secrets, auto_repai
     telegram_config = notifications.get("telegram", {})
     mode = str(notifications.get("mode", "direct")).lower()
 
+    email_config = notifications.get("email", {}) or {}
+
     if mode != "agent":
         telegram_notifier.notify(telegram_config, checks, events, scan_id, secrets=secrets)
+        email_notifier.notify(email_config, checks, events, scan_id, secrets=secrets,
+                              conn=conn, full_config=config)
         return
 
     agent_config = notifications.get("agent", {})
@@ -222,6 +235,10 @@ def _dispatch_notifications(config, checks, events, scan_id, secrets, auto_repai
     telegram_notifier.notify(
         telegram_config, checks, events, scan_id, secrets=secrets,
         force=True, prefix="⚠️ Guardian · agent unreachable",
+    )
+    email_notifier.notify(
+        email_config, checks, events, scan_id, secrets=secrets,
+        force=True, prefix="Guardian - agent unreachable", conn=conn, full_config=config,
     )
 
 
@@ -316,10 +333,18 @@ def _fire_overdue_alerts(config, conn) -> None:
     if not overdue:
         return
     secrets = build_store(config.get("secrets", {}))
-    sent = telegram_notifier.send_text(notifications.get("telegram", {}), _overdue_message(overdue), secrets=secrets)
-    if sent:
+    message = _overdue_message(overdue)
+    sent_telegram = telegram_notifier.send_text(notifications.get("telegram", {}), message, secrets=secrets)
+    # Email is queued in the outbox and retried, so "queued" counts as handed off.
+    queued_email = email_notifier.send_text(
+        notifications.get("email", {}) or {},
+        f"[Guardian] {len(overdue)} critical(s) not acknowledged by your agent",
+        email_notifier.html_to_text(message), secrets=secrets, conn=conn, full_config=config,
+    )
+    if sent_telegram or queued_email:
         db.clear_pending_alerts(conn, [o["check_id"] for o in overdue])
-        print(f"Agent fallback: {len(overdue)} unacknowledged critical(s) sent to Telegram.")
+        channels = " + ".join(n for n, ok in (("Telegram", sent_telegram), ("email", queued_email)) if ok)
+        print(f"Agent fallback: {len(overdue)} unacknowledged critical(s) sent via {channels}.")
 
 
 def load_dotenv(path: str | Path = ".env") -> int:
@@ -529,6 +554,10 @@ def run_scan_loop(config_path: str, interval_seconds: int) -> int:
                 slept += nap
                 try:
                     check_overdue_alerts(config_path)
+                except Exception:
+                    traceback.print_exc()
+                try:
+                    email_notifier.run_maintenance(load_config(config_path))
                 except Exception:
                     traceback.print_exc()
         except KeyboardInterrupt:

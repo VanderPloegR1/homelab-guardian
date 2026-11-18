@@ -68,7 +68,7 @@ Trust artifacts before new features:
 ## Later
 
 - Prometheus `/metrics` exporter (coexist with Grafana stacks)
-- ntfy + generic webhook notifiers
+- ntfy + generic webhook notifiers (email shipped in this fork: outbox, retries, DSN bounce handling)
 - Entry-points plugin API for third-party collectors (after multi-host
   settles the collector interface)
 - Paid hosted features above the single host (alert relay, fleet view) —

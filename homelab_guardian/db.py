@@ -71,6 +71,31 @@ def connect(database_path: str | Path) -> sqlite3.Connection:
         )
         """
     )
+    # Email notifier outbox. Every email Guardian sends is queued here first and
+    # only marked sent once the SMTP server accepts it, so a mail-server outage
+    # delays alerts instead of losing them. Bounces (DSNs) found later in the
+    # sender's mailbox update the row: a transient failure re-queues it, a
+    # permanent one marks it bounced and surfaces as the email_delivery check.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS email_outbox (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'alert',
+            subject TEXT NOT NULL,
+            body TEXT NOT NULL,
+            recipients TEXT NOT NULL,
+            envid TEXT NOT NULL,
+            message_id TEXT,
+            status TEXT NOT NULL DEFAULT 'queued',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            next_attempt_at TEXT NOT NULL,
+            last_error TEXT NOT NULL DEFAULT '',
+            sent_at TEXT,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
     try:  # additive migration for databases created before agent_acked_at
         conn.execute("ALTER TABLE pending_alerts ADD COLUMN agent_acked_at TEXT")
     except sqlite3.OperationalError:
@@ -382,3 +407,95 @@ def save_scan(conn: sqlite3.Connection, snapshot: dict[str, Any]) -> int:
     )
     conn.commit()
     return int(cursor.lastrowid or 0)
+
+
+# --- email outbox (see notifications/email_notifier.py) -------------------
+
+EMAIL_COLUMNS = (
+    "id, created_at, kind, subject, body, recipients, envid, message_id, status, "
+    "attempts, next_attempt_at, last_error, sent_at, updated_at"
+)
+
+
+def _email_dict(row) -> dict[str, Any]:
+    keys = [k.strip() for k in EMAIL_COLUMNS.split(",")]
+    item = dict(zip(keys, row))
+    item["recipients"] = json.loads(item["recipients"] or "[]")
+    return item
+
+
+def enqueue_email(conn, subject: str, body: str, recipients: list[str], envid: str,
+                  kind: str = "alert", now: datetime | None = None) -> int:
+    ts = (now or datetime.now(timezone.utc)).isoformat()
+    cur = conn.execute(
+        "INSERT INTO email_outbox (created_at, kind, subject, body, recipients, envid, status, "
+        "next_attempt_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?)",
+        (ts, kind, subject, body, json.dumps(list(recipients)), envid, ts, ts),
+    )
+    conn.commit()
+    return int(cur.lastrowid)
+
+
+def get_email(conn, email_id: int) -> dict[str, Any] | None:
+    row = conn.execute(f"SELECT {EMAIL_COLUMNS} FROM email_outbox WHERE id = ?", (email_id,)).fetchone()
+    return _email_dict(row) if row else None
+
+
+def due_emails(conn, now: datetime | None = None, limit: int = 20) -> list[dict[str, Any]]:
+    ts = (now or datetime.now(timezone.utc)).isoformat()
+    rows = conn.execute(
+        f"SELECT {EMAIL_COLUMNS} FROM email_outbox WHERE status = 'queued' AND next_attempt_at <= ? "
+        "ORDER BY id LIMIT ?",
+        (ts, limit),
+    ).fetchall()
+    return [_email_dict(r) for r in rows]
+
+
+def update_email(conn, email_id: int, **fields: Any) -> None:
+    allowed = {"status", "attempts", "next_attempt_at", "last_error", "sent_at", "message_id", "subject"}
+    sets = {k: v for k, v in fields.items() if k in allowed}
+    sets["updated_at"] = datetime.now(timezone.utc).isoformat()
+    cols = ", ".join(f"{k} = ?" for k in sets)
+    conn.execute(f"UPDATE email_outbox SET {cols} WHERE id = ?", (*sets.values(), email_id))  # nosec B608 - keys allowlisted
+    conn.commit()
+
+
+def find_email(conn, envid: str | None = None, message_id: str | None = None) -> dict[str, Any] | None:
+    if envid:
+        row = conn.execute(f"SELECT {EMAIL_COLUMNS} FROM email_outbox WHERE envid = ?", (envid,)).fetchone()
+        if row:
+            return _email_dict(row)
+    if message_id:
+        row = conn.execute(f"SELECT {EMAIL_COLUMNS} FROM email_outbox WHERE message_id = ?",
+                           (message_id.strip(),)).fetchone()
+        if row:
+            return _email_dict(row)
+    return None
+
+
+def list_emails(conn, statuses: tuple[str, ...] | None = None, since: str | None = None,
+                limit: int = 50) -> list[dict[str, Any]]:
+    sql = f"SELECT {EMAIL_COLUMNS} FROM email_outbox WHERE 1=1"
+    params: list[Any] = []
+    if statuses:
+        sql += f" AND status IN ({', '.join('?' for _ in statuses)})"
+        params += list(statuses)
+    if since:
+        sql += " AND updated_at >= ?"
+        params.append(since)
+    sql += " ORDER BY id DESC LIMIT ?"
+    params.append(limit)
+    return [_email_dict(r) for r in conn.execute(sql, params).fetchall()]  # nosec B608 - placeholders only
+
+
+def prune_emails(conn, sent_days: float = 7, failed_days: float = 30, now: datetime | None = None) -> int:
+    from datetime import timedelta
+
+    now = now or datetime.now(timezone.utc)
+    cur = conn.execute(
+        "DELETE FROM email_outbox WHERE (status IN ('sent', 'delayed') AND updated_at < ?) "
+        "OR (status IN ('failed', 'bounced') AND updated_at < ?)",
+        ((now - timedelta(days=sent_days)).isoformat(), (now - timedelta(days=failed_days)).isoformat()),
+    )
+    conn.commit()
+    return cur.rowcount
