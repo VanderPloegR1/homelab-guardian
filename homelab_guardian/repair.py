@@ -101,8 +101,21 @@ def _docker_applies(check) -> bool:
     )
 
 
+LOCAL_DOCKER_URL = "unix:///var/run/docker.sock"
+
+
 def _docker_plan(config: dict[str, Any], pcfg: dict[str, Any], check) -> dict[str, Any]:
     name = str(check.evidence.get("name"))
+    # Multi-host mode (collectors.docker.hosts): the playbook runs the local
+    # `docker` CLI, so it may only act on the local daemon. Remote hosts are
+    # usually reached through a read-only proxy anyway; restarting there would
+    # need a write-capable path, which is a separate, deliberate decision.
+    docker_url = check.evidence.get("docker_url")
+    if docker_url and docker_url != LOCAL_DOCKER_URL:
+        raise RepairError(
+            f"Container '{name}' is on Docker host '{check.evidence.get('docker_host')}' ({docker_url}). "
+            "restart_container only acts on the local Docker daemon; restart it on that host."
+        )
     allowed = _normalize_allowed(pcfg, "allowed_containers", "name")
     if name not in allowed:
         raise RepairError(
@@ -717,6 +730,12 @@ def _escalation_diagnostic(check, runner: Callable[..., subprocess.CompletedProc
             name = evidence.get("name")
             if not name:
                 return ""
+            if evidence.get("docker_url"):
+                # Multi-host: read logs through the Docker API at the container's
+                # own endpoint (works via read-only proxies and SSH tunnels).
+                from homelab_guardian.collectors.docker_collector import read_logs
+
+                return read_logs(evidence)
             argv = ["docker", "logs", "--tail", "15", str(name)]
         else:
             return ""

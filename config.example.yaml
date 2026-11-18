@@ -31,6 +31,20 @@ collectors:
     # Docker Compose container names in this setup normally use hyphens.
     exclude_containers:
       - "homelab-guardian*"
+    # Watch several Docker hosts from one Guardian (docs/multi-host-docker.md).
+    # When present, DOCKER_HOST/socket_url are ignored and each host's checks
+    # are namespaced (docker_unavailable_<host>, "Containers: <host>" group).
+    # An unreachable host is critical unless critical_on_unreachable: false.
+    # Recommended transport: an SSH tunnel to a loopback-only read-only proxy.
+    # hosts:
+    #   - name: llm-server
+    #     url: tcp://tunnel-llm-server:2375
+    #   - name: mailcow
+    #     url: tcp://tunnel-mailcow:2375
+    #     exclude_containers: ["watchtower"]
+    #   - name: bc250
+    #     url: tcp://tunnel-bc250:2375
+    #     critical_on_unreachable: false
 
   homeassistant:
     # Read-only API collection. Requires:
