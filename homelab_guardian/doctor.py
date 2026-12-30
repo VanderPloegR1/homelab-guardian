@@ -95,6 +95,23 @@ def _check_docker(config: dict[str, Any]) -> HealthCheck | None:
     docker_config = config.get("collectors", {}).get("docker", {})
     if not docker_config.get("enabled", False):
         return None
+    hosts = docker_config.get("hosts") or []
+    if hosts:
+        # Multi-host mode: DOCKER_HOST/socket_url are not used. A live
+        # reachability check per host is what the scan itself reports.
+        names = [str((h or {}).get("name") or (h or {}).get("url") or "?") for h in hosts if isinstance(h, dict)]
+        missing = [str(h.get("url")) for h in hosts if isinstance(h, dict)
+                   and str(h.get("url") or "").startswith("unix://")
+                   and not Path("/" + str(h["url"]).removeprefix("unix://").lstrip("/")).exists()]
+        return HealthCheck(
+            "preflight_docker_socket",
+            "Docker hosts",
+            "warning" if missing else "ok",
+            (f"Local Docker socket(s) not found: {', '.join(missing)}" if missing else
+             f"Docker collector watches {len(names)} host(s): {', '.join(names)}."),
+            {"hosts": names, "missing_sockets": missing},
+            "Run a scan to see each host's reachability (docker_unavailable_<host> checks).",
+        )
     socket_url = os.environ.get("DOCKER_HOST") or docker_config.get("socket_url") or "unix:///var/run/docker.sock"
     socket_path = _socket_path(socket_url)
     if socket_path and not socket_path.exists():
